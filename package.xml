@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <package format="3">
   <name>fsm_localisation</name>
-  <version>1.0.0</version>
+  <version>1.1.0</version>
   <description>Correspondenceless scan matching of panoramic 2D lidar scans in the frequency domain, in two modes: lidar odometry from consecutive scans, and correction of a pose estimate against an occupancy grid.</description>
   <maintainer email="alexandros.filotheou@gmail.com">Alexandros Filotheou</maintainer>
   <author email="alexandros.filotheou@gmail.com">Alexandros Filotheou</author>
@@ -34,6 +34,13 @@
   <test_depend>ament_cmake_gtest</test_depend>
   <test_depend>launch_testing_ament_cmake</test_depend>
   <test_depend>launch_testing_ros</test_depend>
+  <test_depend>launch</test_depend>
+  <test_depend>launch_ros</test_depend>
+  <test_depend>launch_testing</test_depend>
+  <test_depend>python3-pytest</test_depend>
+  <test_depend>rcl_interfaces</test_depend>
+  <test_depend>rclpy</test_depend>
+  <test_depend>tf2_msgs</test_depend>
 
   <export>
     <build_type>ament_cmake</build_type>

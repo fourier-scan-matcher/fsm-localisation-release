@@ -156,6 +156,9 @@ if(BUILD_TESTING)
   ament_add_gtest(test_fsm_localisation_invalid_ranges
     test/test_invalid_ranges.cpp)
 
+  ament_add_gtest(test_fsm_localisation_keyframes
+    test/test_keyframes.cpp)
+
   ament_add_gtest(test_fsm_localisation_liveness_guards
     test/test_liveness_guards.cpp
     TIMEOUT 10)
@@ -165,7 +168,7 @@ if(BUILD_TESTING)
 
   ament_add_gtest(test_fsm_localisation_node_params
     test/test_node_params.cpp
-    ENV ROS_DOMAIN_ID=71)
+    ENV ROS_DOMAIN_ID=81)
   target_link_libraries(test_fsm_localisation_node_params
     fsm_localisation_interface)
 
@@ -211,8 +214,12 @@ if(BUILD_TESTING)
     ENV ROS_DOMAIN_ID=76
     APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/test)
 
+  add_launch_test(test/test_both_modes.py TIMEOUT 300
+    ENV ROS_DOMAIN_ID=85
+    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/test)
+
   add_launch_test(test/test_mode_switch.py TIMEOUT 300
-    ENV ROS_DOMAIN_ID=77
+    ENV ROS_DOMAIN_ID=82
     APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/test)
 
   add_launch_test(test/test_refuses_to_start.py TIMEOUT 300
@@ -223,10 +230,31 @@ if(BUILD_TESTING)
     ENV ROS_DOMAIN_ID=79
     APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/test)
 
+  add_launch_test(test/test_clear_and_stop.py TIMEOUT 300
+    ENV ROS_DOMAIN_ID=87
+    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/test)
+
+  add_launch_test(test/test_scan_times.py TIMEOUT 300
+    ENV ROS_DOMAIN_ID=83
+    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/test)
+
+  add_launch_test(test/test_wheel_start.py TIMEOUT 300
+    ENV ROS_DOMAIN_ID=84
+    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/test)
+
+  add_launch_test(test/test_wheel_start_on_robot.py TIMEOUT 300
+    ENV ROS_DOMAIN_ID=86
+    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/test)
+
+  add_launch_test(test/test_wheel_start_without_route.py TIMEOUT 300
+    ENV ROS_DOMAIN_ID=80
+    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/test)
+
   foreach(test_target test_fsm_localisation_cbgl_defects test_fsm_localisation_core
                       test_fsm_localisation_core_golden
                       test_fsm_localisation_dft test_fsm_localisation_geometry
                       test_fsm_localisation_invalid_ranges
+                      test_fsm_localisation_keyframes
                       test_fsm_localisation_liveness_guards test_fsm_localisation_params
                       test_fsm_localisation_reference_handle
                       test_fsm_localisation_scan_handling
