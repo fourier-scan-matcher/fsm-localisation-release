@@ -48,12 +48,24 @@
     # --------------------------------------------------------------------------
     # Frames
     # --------------------------------------------------------------------------
-    # The node publishes the transform between consecutive laser frames, from
-    # base_frame_id to lo_frame_id, and the current pose estimate with respect
-    # to global_frame_id. Frame names carry no leading slash; tf2 rejects one.
+    # The node publishes the current pose estimate with respect to
+    # global_frame_id. Frame names carry no leading slash; tf2 rejects one.
     global_frame_id: "map"
-    base_frame_id:   "base_laser_link"
-    lo_frame_id:     "lo"
+
+    # The node places base_frame_id in lo_frame_id at every matched scan. The
+    # transform is the displacement of the laser since the last matched scan.
+    # base_frame_id is a frame of the node's own, so that no frame of the
+    # robot's tree gains a second parent. Set it to the laser's own frame only
+    # when nothing else places that frame. On a robot whose tree places the
+    # laser, the laser would lose its place there. A correcting node beside
+    # this one could then make no correction, and start_from_wheel_odometry
+    # would no longer find the laser in odom_frame_id.
+    #
+    # Only the transform uses base_frame_id. The messages on lo_topic name the
+    # scan's own frame as their child_frame_id, so that a consumer can carry
+    # the velocity to the robot through the robot's tree.
+    base_frame_id: "fsm_localisation/sensor"
+    lo_frame_id:   "lo"
 
     # --------------------------------------------------------------------------
     # Matcher
@@ -129,6 +141,85 @@
     # When every candidate angle fails its trial translation, start a recovery
     # rather than carry on with the angle of a candidate that failed.
     recover_on_failed_sift: false
+
+    # --------------------------------------------------------------------------
+    # Keyframes
+    # --------------------------------------------------------------------------
+    # Each scan is matched against the keyframe, a scan kept with the pose it
+    # was taken at, rather than always against the scan before it. A scan
+    # whose match lies at least keyframe_distance metres or keyframe_angle
+    # radians from the keyframe becomes the keyframe. Every scan is still
+    # matched and still yields a pose and an increment.
+    #
+    # A sensor that moves little between two scans gives the matcher a motion
+    # too small to measure in full, and the shortfall adds up scan after scan.
+    # Matching against an older scan gives it a longer motion to measure, and
+    # a standing sensor keeps one keyframe rather than adding up small false
+    # steps.
+    #
+    # With either of them at 0, every scan becomes the keyframe, which is how
+    # this odometry matched before it had keyframes. Both are 0 here, so
+    # keyframes are off. On recorded drives matched at all 3600 rays of the
+    # sensor, keyframes made the large errors worse on two of three drives,
+    # and they did best with a lower size_scan. doc/parameters.md has the
+    # figures.
+    keyframe_distance: 0.0
+    keyframe_angle:    0.0
+
+    # Each match starts where the scan would lie had it repeated the motion
+    # between the two scans before it, rather than at the keyframe's pose.
+    # That motion is scaled by the time since the scan before over the time
+    # it took, so a scan after dropped scans starts as far on as the sensor
+    # went at the same speed and turning rate. A match that starts at the
+    # keyframe can settle on no motion at all while the sensor has moved, and
+    # a keyframe that is renewed only by its matches then holds that error
+    # until the sensor stops. Off, every match starts at the keyframe's pose,
+    # unless start_from_wheel_odometry is on. Without keyframes that pose is
+    # the pose of the scan before, where version 1.0.0 started each match.
+    #
+    # The node forgets that motion when a match starts outside the keyframe, as
+    # after a long gap between two scans. It also forgets it at ~/start after a
+    # stop, and when the stamps of the scans jump back. The next match then
+    # starts at the last pose, or at the keyframe's pose when the last pose lies
+    # outside the keyframe too.
+    start_from_previous_motion: false
+
+    # Each match starts where the wheel odometry's motion since the scan
+    # before puts the scan, in place of the previous motion. The sensor is
+    # placed in odom_frame_id at each scan's stamp through the transform tree,
+    # waiting at most tf_lookup_timeout seconds. A scan the tree cannot place
+    # starts as start_from_previous_motion says, and the node warns at most
+    # once every 10 s. While the tree holds no route between the two frames
+    # at its newest time, such as for a misspelt frame name, a recording
+    # without the sensor's mounting or a wheel odometry that has not started
+    # yet, a scan does not wait. Off, the odometry uses no wheel odometry at
+    # all.
+    #
+    # When that start lies outside the keyframe, as when the wheel odometry
+    # begins anew elsewhere, the scan is matched once more as if this setting
+    # were off, and the node warns at most once every 10 s. A scan whose stamp
+    # is not later than the last matched scan's leaves the wheels out too.
+    #
+    # A jump of the wheel odometry that keeps the start inside the keyframe is
+    # not noticed, and the match can settle on a wrong pose. max_speed and
+    # max_turn_rate refuse such a match only while it is faster than the
+    # limits, counted from the last matched scan. That time grows with each
+    # refused scan, so the limits delay the wrong pose and do not prevent it.
+    start_from_wheel_odometry: false
+
+    # The fastest the sensor can move, in metres per second, and turn, in
+    # radians per second. A match that puts the sensor further from the last
+    # scan, or turns it further, than that over the time between the two
+    # scans' stamps is refused: the scan gets no pose, and the next scan is
+    # matched as if it had not come. A match started from the previous motion
+    # that went wrong once would otherwise pass its wrong motion on to every
+    # match after it. A scan whose stamp is not later than the last matched
+    # scan's has no limit, because the time between the two is not known. 0
+    # sets no limit.
+    max_speed:     0.0
+    max_turn_rate: 0.0
+    odom_frame_id: "odom"
+    tf_lookup_timeout: 0.1
 
     # --------------------------------------------------------------------------
     # Node behaviour

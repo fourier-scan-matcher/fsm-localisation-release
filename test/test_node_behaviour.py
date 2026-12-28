@@ -191,11 +191,33 @@ class TestNodeBehaviour(unittest.TestCase):
 
         transform = self.harness.transforms[-1].transforms[0]
         self.assertEqual(transform.header.frame_id, 'lo')
-        self.assertEqual(transform.child_frame_id, 'base_laser_link')
+        self.assertEqual(transform.child_frame_id, 'fsm_localisation/sensor')
 
         for name in (odometry.header.frame_id, odometry.child_frame_id,
                      self.harness.poses[-1].header.frame_id):
             self.assertFalse(name.startswith('/'), name)
+
+    def test_the_odometry_names_the_frame_of_its_scan(self):
+        """
+        Name the scan's own frame in the odometry, and not in the transform.
+
+        A robot's tree places the scan's frame, so a consumer can carry the
+        velocity to the robot from there. The transform places a frame of the
+        node's own.
+        """
+        self.harness.call('start')
+        self.harness.clear()
+        for stamp, x in ((FIRST_STAMP, 3.0), (SECOND_STAMP, 3.02)):
+            scan = build_scan(stamp, (x, 2.5, 0.0))
+            scan.header.frame_id = 'another_laser_link'
+            self.harness.publish(scan)
+            self.harness.spin()
+
+        self.assertEqual(self.harness.odometry[-1].child_frame_id,
+                         'another_laser_link')
+        self.assertEqual(
+            self.harness.transforms[-1].transforms[0].child_frame_id,
+            'fsm_localisation/sensor')
 
     def test_a_scan_of_a_different_length_is_matched_rather_than_dropped(self):
         """
@@ -224,7 +246,7 @@ class TestNodeBehaviour(unittest.TestCase):
         expected = {
             'scan_topic': '/base_scan',
             'global_frame_id': 'map',
-            'base_frame_id': 'base_laser_link',
+            'base_frame_id': 'fsm_localisation/sensor',
             'lo_frame_id': 'lo',
             'size_scan': 0,
             'min_magnification_size': 0,
@@ -235,6 +257,13 @@ class TestNodeBehaviour(unittest.TestCase):
             'max_recoveries': 10,
             'rng_seed': 0,
             'ray_search': 'angular',
+            'keyframe_distance': 0.0,
+            'keyframe_angle': 0.0,
+            'start_from_previous_motion': False,
+            'start_from_wheel_odometry': False,
+            'max_speed': 0.0,
+            'max_turn_rate': 0.0,
+            'odom_frame_id': 'odom',
             'scan_qos_reliability': 'reliable',
             'scan_qos_depth': 1,
         }
@@ -277,6 +306,34 @@ class TestNodeBehaviour(unittest.TestCase):
                              'the node does not appear among the subscribers')
         self.assertEqual(subscription.qos_profile.reliability,
                          ReliabilityPolicy.RELIABLE)
+
+    def test_the_velocity_after_an_unusable_scan_spans_both_periods(self):
+        """
+        Count the time of the velocity from the last matched scan.
+
+        The second scan has no valid range, so the displacement at the third
+        one counts from the first, 0.2 s earlier. The velocity has to be that
+        displacement over the same 0.2 s.
+        """
+        self.harness.call('start')
+        self.harness.publish(build_scan(FIRST_STAMP, (3.0, 2.5, 0.0)))
+        self.harness.spin()
+
+        unusable = build_scan(SECOND_STAMP, (3.02, 2.5, 0.0))
+        unusable.ranges = [0.0] * len(unusable.ranges)
+        self.harness.publish(unusable)
+        self.harness.spin()
+        self.harness.clear()
+
+        self.harness.publish(build_scan(THIRD_STAMP, (3.04, 2.5, 0.0)))
+        self.harness.spin()
+
+        self.assertEqual(len(self.harness.odometry), 1)
+        odometry = self.harness.odometry[0]
+        displacement = odometry.pose.pose.position.x
+        self.assertGreater(displacement, 0.0)
+        self.assertAlmostEqual(odometry.twist.twist.linear.x,
+                               displacement / 0.2)
 
     def test_two_scans_sharing_a_stamp_report_no_velocity(self):
         """

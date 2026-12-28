@@ -59,6 +59,45 @@ bool isFinite(const double value)
   return ((bits >> 52) & 0x7FFU) != 0x7FFU;
 }
 
+/**
+ * @brief The planar pose a homogeneous transform carries.
+ */
+Pose poseOf(const Eigen::Matrix3d& transform)
+{
+  return Pose{
+    transform(0, 2),
+    transform(1, 2),
+    std::atan2(transform(1, 0), transform(0, 0))};
+}
+
+/**
+ * @brief A planar motion scaled as a constant twist: the same turning rate
+ * and speed along the arc, for `ratio` times as long.
+ */
+Eigen::Matrix3d scaledMotion(const Eigen::Matrix3d& motion, const double ratio)
+{
+  const Pose pose = poseOf(motion);
+  const double turned = ratio * pose.t;
+
+  const auto arc = [](const double angle) -> std::pair<double, double>
+  {
+    if (std::fabs(angle) < 1e-9)
+      return {1.0, 0.0};
+    return {std::sin(angle) / angle, (1.0 - std::cos(angle)) / angle};
+  };
+
+  const auto [a, b] = arc(pose.t);
+  const double determinant = a * a + b * b;
+  const double vx = (a * pose.x + b * pose.y) / determinant;
+  const double vy = (-b * pose.x + a * pose.y) / determinant;
+
+  const auto [c, d] = arc(turned);
+
+  return FSM::Utils::computeTransform(
+    Pose{ratio * (c * vx - d * vy), ratio * (d * vx + c * vy), turned},
+    Eigen::Matrix3d::Identity());
+}
+
 std::optional<std::vector<double>> reduceScan(
   const std::span<const double> ranges,
   std::size_t& match_size,
@@ -124,6 +163,23 @@ std::string validate(const Parameters& parameters)
   if (parameters.max_magnification_size < parameters.min_magnification_size)
     return "max_magnification_size must not be smaller than "
       "min_magnification_size";
+
+  if (!isFinite(parameters.keyframe_distance)
+    || parameters.keyframe_distance < 0.0)
+    return "keyframe_distance must be a finite number and not negative, got "
+      + std::to_string(parameters.keyframe_distance);
+
+  if (!isFinite(parameters.keyframe_angle) || parameters.keyframe_angle < 0.0)
+    return "keyframe_angle must be a finite number and not negative, got "
+      + std::to_string(parameters.keyframe_angle);
+
+  if (!isFinite(parameters.max_speed) || parameters.max_speed < 0.0)
+    return "max_speed must be a finite number and not negative, got "
+      + std::to_string(parameters.max_speed);
+
+  if (!isFinite(parameters.max_turn_rate) || parameters.max_turn_rate < 0.0)
+    return "max_turn_rate must be a finite number and not negative, got "
+      + std::to_string(parameters.max_turn_rate);
 
   if (parameters.ray_search != "angular" && parameters.ray_search != "windowed")
     return "ray_search must be \"angular\" or \"windowed\", got \""
@@ -195,24 +251,57 @@ Matcher::Matcher(const Parameters& parameters)
 : parameters_(parameters),
   match_size_(parameters.size_scan)
 {
+  if (match_size_ > 0)
+  {
+    FSM::DFTUtils::forwardPlan(match_size_);
+    FSM::DFTUtils::inversePlan(match_size_);
+  }
 }
 
 Pose Matcher::accumulatedPose() const
 {
-  return Pose{
-    accumulated_(0, 2),
-    accumulated_(1, 2),
-    std::atan2(accumulated_(1, 0), accumulated_(0, 0))};
+  return poseOf(accumulated_);
+}
+
+bool Matcher::isPlausible(const Pose& motion, const double elapsed) const
+{
+  const bool too_fast = parameters_.max_speed > 0.0 &&
+    std::hypot(motion.x, motion.y) > parameters_.max_speed * elapsed;
+  const bool turns_too_fast = parameters_.max_turn_rate > 0.0 &&
+    std::fabs(motion.t) > parameters_.max_turn_rate * elapsed;
+
+  return !too_fast && !turns_too_fast;
+}
+
+Eigen::Matrix3d Matcher::predictedMotion(
+  const std::optional<double>& elapsed) const
+{
+  if (!last_increment_)
+    return Eigen::Matrix3d::Identity();
+
+  if (!elapsed || !last_increment_duration_)
+    return *last_increment_;
+
+  return scaledMotion(*last_increment_, *elapsed / *last_increment_duration_);
 }
 
 void Matcher::clearTrajectory()
 {
   trajectory_.clear();
+  keyframe_ = accumulated_.inverse() * keyframe_;
   accumulated_ = Eigen::Matrix3d::Identity();
 }
 
+void Matcher::forgetMotion()
+{
+  last_increment_ = std::nullopt;
+  last_increment_duration_ = std::nullopt;
+}
+
 std::expected<MatchResult, MatchError>
-Matcher::process(std::span<const double> ranges)
+Matcher::process(std::span<const double> ranges,
+  const std::optional<Pose>& wheel_motion,
+  const std::optional<double>& stamp)
 {
   if (ranges.size() < parameters_.size_scan)
     return std::unexpected(MatchError::scan_too_short);
@@ -232,6 +321,7 @@ Matcher::process(std::span<const double> ranges)
   if (reference_scan_.empty())
   {
     reference_scan_ = std::move(scan);
+    last_stamp_ = stamp;
     return std::unexpected(MatchError::no_reference_yet);
   }
 
@@ -240,26 +330,102 @@ Matcher::process(std::span<const double> ranges)
   const std::vector<std::pair<double, double>> reference_points =
     FSM::Utils::scan2points(reference_scan_, origin);
 
-  const FSM::MatchOutput match = FSM::Match::fmt(scan, origin,
-    reference_points, FSM::DFTUtils::forwardPlan(match_size_),
-    FSM::DFTUtils::inversePlan(match_size_), input_parameters);
+  const bool time_restarts = stamp && last_stamp_ && *stamp <= *last_stamp_;
 
-  accumulated_ = FSM::Utils::computeTransform(match.pose, accumulated_);
+  if (time_restarts)
+    forgetMotion();
+
+  const std::optional<double> elapsed = stamp && last_stamp_ && !time_restarts
+    ? std::optional<double>(*stamp - *last_stamp_) : std::nullopt;
+
+  double execution_time = 0.0;
+
+  const auto matchFrom = [&](const Pose& start)
+  {
+    const FSM::MatchOutput output = FSM::Match::fmt(scan, start,
+      reference_points, FSM::DFTUtils::forwardPlan(match_size_),
+      FSM::DFTUtils::inversePlan(match_size_), input_parameters);
+    execution_time += output.op.exec_time;
+    return output;
+  };
+
+  const Pose start_without_wheels = parameters_.start_from_previous_motion
+    ? poseOf(keyframe_.inverse() * accumulated_ * predictedMotion(elapsed))
+    : origin;
+
+  const bool from_wheel = parameters_.start_from_wheel_odometry &&
+    wheel_motion.has_value() && !time_restarts;
+
+  const FSM::MatchOutput first_match = matchFrom(from_wheel
+    ? poseOf(keyframe_.inverse() * accumulated_ *
+      FSM::Utils::computeTransform(*wheel_motion,
+        Eigen::Matrix3d::Identity()))
+    : start_without_wheels);
+
+  const bool wheels_left_out =
+    from_wheel && first_match.op.start_outside_reference;
+
+  const FSM::MatchOutput second_match =
+    wheels_left_out ? matchFrom(start_without_wheels) : first_match;
+
+  const bool last_pose_left_out =
+    second_match.op.start_outside_reference && !last_increment_;
+
+  const FSM::MatchOutput match =
+    last_pose_left_out ? matchFrom(origin) : second_match;
+
+  if (match.op.start_outside_reference)
+  {
+    forgetMotion();
+    return std::unexpected(MatchError::start_outside_reference);
+  }
+
+  const bool matched_against_previous = keyframe_is_previous_;
+
+  const Eigen::Matrix3d matched =
+    FSM::Utils::computeTransform(match.pose, keyframe_);
+  const Eigen::Matrix3d increment = accumulated_.inverse() * matched;
+
+  if (elapsed && !isPlausible(poseOf(increment), *elapsed))
+    return std::unexpected(MatchError::implausible_motion);
+
+  accumulated_ = matched;
   trajectory_.push_back(accumulatedPose());
 
-  reference_scan_ = std::move(scan);
+  if (!time_restarts && !last_pose_left_out)
+  {
+    last_increment_ = increment;
+    last_increment_duration_ = elapsed;
+  }
+
+  last_stamp_ = stamp;
+
+  keyframe_is_previous_ =
+    std::hypot(match.pose.x, match.pose.y) >= parameters_.keyframe_distance
+    || std::fabs(match.pose.t) >= parameters_.keyframe_angle;
+
+  if (keyframe_is_previous_)
+  {
+    reference_scan_ = std::move(scan);
+    keyframe_ = accumulated_;
+  }
 
   return MatchResult{
-    match.pose,
+    matched_against_previous ? match.pose : poseOf(increment),
     accumulatedPose(),
-    match.op.exec_time,
-    match.op.num_recoveries};
+    execution_time,
+    match.op.num_recoveries,
+    match.op.rc,
+    match.op.tc,
+    wheels_left_out};
 }
 
 void Matcher::setInitialPose(const Pose& pose)
 {
+  const Eigen::Matrix3d keyframe_from_last = accumulated_.inverse() * keyframe_;
   accumulated_ =
     FSM::Utils::computeTransform(pose, Eigen::Matrix3d::Identity());
+  keyframe_ = accumulated_ * keyframe_from_last;
 }
 
 }
