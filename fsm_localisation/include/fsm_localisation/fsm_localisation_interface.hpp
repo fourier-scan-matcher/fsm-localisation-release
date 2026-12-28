@@ -38,6 +38,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/laser_scan.hpp>
 #include <std_srvs/srv/trigger.hpp>
+#include <tf2/LinearMath/Transform.hpp>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_broadcaster.hpp>
 #include <tf2_ros/transform_listener.h>
@@ -124,11 +125,33 @@ private:
   void publishMapScan(const sensor_msgs::msg::LaserScan& real_scan,
     const Pose& corrected_sensor, const bool upside_down,
     const rclcpp::Time& stamp);
+  /**
+   * @brief Publish the last displacement and the velocity it has over
+   * `interval` seconds.
+   * @param sensor_frame_id the scan's own frame, which the message names as
+   * its child frame. The robot's tree places that frame, so a consumer can
+   * carry the velocity to the robot.
+   */
   void publishOdometry(const MatchResult& result, const rclcpp::Time& stamp,
-    double interval);
+    double interval, const std::string& sensor_frame_id);
   void publishPath(const MatchResult& result, const rclcpp::Time& stamp);
   void publishPose(const MatchResult& result, const rclcpp::Time& stamp);
+  /**
+   * @brief Place `base_frame_id` in `lo_frame_id` at the last displacement.
+   */
   void publishTransform(const MatchResult& result, const rclcpp::Time& stamp);
+
+  /**
+   * @brief Read `tf_lookup_timeout`; refuse to start on a negative or non
+   * finite value.
+   */
+  rclcpp::Duration readTransformTimeout();
+
+  /**
+   * @brief Read a topic's name; refuse to start on one that is empty or that
+   * no topic can have.
+   */
+  std::string readTopic(const std::string& name);
 
   Mode readMode();
   Parameters readParameters(const Mode mode);
@@ -137,6 +160,20 @@ private:
 
   void scanCallback(sensor_msgs::msg::LaserScan::ConstSharedPtr scan);
 
+  /**
+   * @brief The scan's sensor in the wheel odometry frame at the scan's stamp.
+   * @return `std::nullopt`, after a rate-limited warning, when the transform
+   * tree cannot give it within the lookup timeout. While the tree holds no
+   * route between the two frames at its newest time, the lookup does not wait.
+   */
+  std::optional<tf2::Transform> sensorInWheelOdometry(
+    const sensor_msgs::msg::LaserScan& scan);
+
+  /**
+   * @brief Wait for one message on the initial pose topic and take its pose.
+   * One call waits at a time. While it waits, any other call is answered at
+   * once, without success.
+   */
   void setInitialPose(
     const std::shared_ptr<std_srvs::srv::Trigger::Request> request,
     std::shared_ptr<std_srvs::srv::Trigger::Response> response);
@@ -164,12 +201,20 @@ private:
   std::unique_ptr<tf2_ros::TransformBroadcaster> transform_broadcaster_;
 
   std::string global_frame_id_;
+
+  /** @brief The frame that the transform of odometry mode places. */
   std::string base_frame_id_;
 
   /** @brief Start and stop write it and callbacks read it on other threads. */
   std::atomic<bool> locked_{true};
 
   std::unique_ptr<Matcher> matcher_;
+
+  /**
+   * @brief Held while a scan is matched and published, and while a service
+   * clears the trajectory or sets the initial pose.
+   */
+  std::mutex matcher_mutex_;
 
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odometry_publisher_;
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pose_publisher_;
@@ -183,7 +228,25 @@ private:
   std::string initial_pose_topic_;
   std::string lo_frame_id_;
 
+  /** @brief In no executor, so that a waiting call takes its own message. */
+  rclcpp::CallbackGroup::SharedPtr initial_pose_group_;
+
+  /** @brief Held by the one call that waits for an initial pose. */
+  std::mutex initial_pose_mutex_;
+
+  /** @brief The stamp of the last scan, whether it was matched or not. */
   rclcpp::Time previous_stamp_{0, 0, RCL_ROS_TIME};
+
+  /**
+   * @brief The stamp of the last matched scan, from which the next
+   * displacement counts.
+   */
+  rclcpp::Time matched_stamp_{0, 0, RCL_ROS_TIME};
+
+  std::string odom_frame_id_;
+
+  /** @brief The sensor in the wheel odometry frame at the last matched scan. */
+  std::optional<tf2::Transform> previous_sensor_in_odom_;
 
   rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr map_subscription_;
   rclcpp::Subscription<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr
