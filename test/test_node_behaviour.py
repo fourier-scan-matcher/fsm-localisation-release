@@ -35,6 +35,21 @@ import math
 import time
 import unittest
 
+from fsm_covariance_test_support import (
+    blocks_agree,
+    carried_from_base,
+    determinant,
+    interval_between,
+    negative_minors,
+    outside_planar_block,
+    parameter_values,
+    planar_block,
+    ROUNDING_TOLERANCE,
+    size_of,
+    stamp_of,
+    subtracted,
+    transposed,
+)
 from fsm_localisation_test_support import (
     BEFORE_ZERO_STAMP,
     build_scan,
@@ -44,15 +59,25 @@ from fsm_localisation_test_support import (
     SECOND_STAMP,
     SERVICE_TIMEOUT,
     THIRD_STAMP,
+    with_sector_reading,
 )
 import launch
 import launch_ros.actions
 import launch_testing
 import launch_testing.actions
 import pytest
+from rcl_interfaces.msg import ParameterType
 from rcl_interfaces.srv import GetParameters
 import rclpy
 from rclpy.qos import ReliabilityPolicy
+
+FITTED_COVARIANCE_SCALES = {
+    'map_covariance_scale': 3500.0,
+    'odometry_covariance_scale': 440.0,
+}
+
+RANGE_MIN = 0.023
+BELOW_RANGE_MIN = 0.001
 
 
 @pytest.mark.launch_test
@@ -263,6 +288,8 @@ class TestNodeBehaviour(unittest.TestCase):
             'start_from_wheel_odometry': False,
             'max_speed': 0.0,
             'max_turn_rate': 0.0,
+            'max_uncertainty_xy': 0.2,
+            'max_uncertainty_t': math.pi / 4,
             'odom_frame_id': 'odom',
             'scan_qos_reliability': 'reliable',
             'scan_qos_depth': 1,
@@ -335,6 +362,32 @@ class TestNodeBehaviour(unittest.TestCase):
         self.assertAlmostEqual(odometry.twist.twist.linear.x,
                                displacement / 0.2)
 
+    def test_readings_below_range_min_are_read_as_missing(self):
+        """
+        Publish the step that the same scans give with those readings missing.
+
+        A sixth of the rays of every scan reads 0.001 m, below the range_min
+        of 0.023 m that the scan carries. The step expected is the one that
+        the node publishes when the same rays are not a number.
+        """
+        self.harness.call('start')
+
+        steps = {}
+        for reading, stamps in ((math.nan, (FIRST_STAMP, SECOND_STAMP)),
+                                (BELOW_RANGE_MIN,
+                                 (THIRD_STAMP, FOURTH_STAMP))):
+            for stamp, x in zip(stamps, (3.0, 3.05)):
+                scan = build_scan(stamp, (x, 2.5, 0.0))
+                scan.range_min = RANGE_MIN
+                scan.ranges = with_sector_reading(scan.ranges, reading)
+                steps[reading] = self.harness.step_after(scan, timeout=2.0)
+
+        missing = steps[math.nan].pose.pose
+        below = steps[BELOW_RANGE_MIN].pose.pose
+        self.assertAlmostEqual(below.position.x, missing.position.x)
+        self.assertAlmostEqual(below.position.y, missing.position.y)
+        self.assertAlmostEqual(below.orientation.z, missing.orientation.z)
+
     def test_two_scans_sharing_a_stamp_report_no_velocity(self):
         """
         A repeated stamp is ordinary input and must not yield an infinity.
@@ -378,6 +431,174 @@ class TestNodeBehaviour(unittest.TestCase):
                         'the measured displacement was dropped as well')
         self.assertTrue(math.isfinite(position.y),
                         'the measured displacement was dropped as well')
+
+    def test_the_step_carries_a_covariance(self):
+        """
+        Publish a step covariance that is not all zeros after a match.
+
+        A filter reads a covariance of zeros as a step known exactly.
+        """
+        self.harness.call('start')
+        self.harness.clear()
+        self.drive([(3.0, 2.5, 0.0), (3.02, 2.5, 0.0)],
+                   [FIRST_STAMP, SECOND_STAMP])
+
+        self.assertGreater(len(self.harness.odometry), 0)
+        self.assertTrue(any(self.harness.odometry[-1].pose.covariance),
+                        'the step was published with a covariance of zeros')
+
+    def test_the_velocity_covariance_is_the_step_over_the_squared_interval(
+            self):
+        """
+        Divide the step covariance by the squared time since the last match.
+
+        The third scan has no valid range, so the fourth counts from the
+        second. The intervals come from the header stamps the scans carry.
+        The first scan is matched against the last scan of the case before,
+        so only the second and the fourth are examined.
+        """
+        self.harness.call('start')
+        self.harness.clear()
+        self.drive([(3.0, 2.5, 0.0), (3.02, 2.5, 0.0)],
+                   [FIRST_STAMP, SECOND_STAMP])
+
+        unusable = build_scan(THIRD_STAMP, (3.04, 2.5, 0.0))
+        unusable.ranges = [0.0] * len(unusable.ranges)
+        self.harness.publish(unusable)
+        self.harness.spin()
+
+        self.harness.publish(build_scan(FOURTH_STAMP, (3.06, 2.5, 0.0)))
+        self.harness.spin()
+
+        examined = {stamp_of(odometry): odometry
+                    for odometry in self.harness.odometry}
+
+        for stamp, matched_before in ((SECOND_STAMP, FIRST_STAMP),
+                                      (FOURTH_STAMP, SECOND_STAMP)):
+            self.assertIn(stamp, examined, 'no step at %s' % (stamp,))
+            odometry = examined[stamp]
+            interval = interval_between(matched_before, stamp_of(odometry))
+            self.assertTrue(any(odometry.pose.covariance),
+                            'the step at %s carries a covariance of zeros, '
+                            'so dividing it proves nothing'
+                            % (stamp_of(odometry),))
+            for index, (pose, twist) in enumerate(
+                    zip(odometry.pose.covariance, odometry.twist.covariance)):
+                self.assertTrue(
+                    math.isclose(twist, pose / interval ** 2,
+                                 rel_tol=ROUNDING_TOLERANCE),
+                    'entry %d at %s: twist %r, pose %r over %r s squared'
+                    % (index, stamp_of(odometry), twist, pose, interval))
+
+    def test_the_estimate_covariance_fills_only_x_y_and_yaw(self):
+        """
+        Fill the x, y and yaw block of the pose covariance and nothing else.
+
+        The block's variances are positive and the block is symmetric, since
+        the node estimates no covariance for z, roll or pitch.
+        """
+        self.harness.call('start')
+        self.harness.clear()
+        self.drive([(3.0, 2.5, 0.0), (3.02, 2.5, 0.0)],
+                   [FIRST_STAMP, SECOND_STAMP])
+
+        self.assertGreater(len(self.harness.poses), 0)
+        covariance = self.harness.poses[-1].pose.covariance
+        block = planar_block(covariance)
+
+        for axis in range(len(block)):
+            self.assertGreater(block[axis][axis], 0.0, 'axis %d' % axis)
+        self.assertTrue(blocks_agree(block, transposed(block)),
+                        'the block is not symmetric: %r' % block)
+        self.assertEqual(outside_planar_block(covariance),
+                         [0.0] * len(outside_planar_block(covariance)))
+
+    def test_the_estimate_covariance_does_not_shrink_between_keyframes(self):
+        """
+        Grow the pose covariance from each keyframe to the next.
+
+        Keyframes are off by default, so every scan is one. Each covariance is
+        compared with the one before it carried to the new pose through the
+        positions both poses were published at.
+        """
+        self.harness.call('start')
+        self.harness.clear()
+        self.drive([(3.0, 2.5, 0.0), (3.02, 2.51, 0.0), (3.04, 2.52, 0.0),
+                    (3.06, 2.53, 0.0)],
+                   [FIRST_STAMP, SECOND_STAMP, THIRD_STAMP, FOURTH_STAMP])
+
+        self.assertGreaterEqual(len(self.harness.poses), 3)
+
+        for before, after in zip(self.harness.poses, self.harness.poses[1:]):
+            old = planar_block(before.pose.covariance)
+            new = planar_block(after.pose.covariance)
+            self.assertGreater(determinant(old), 0.0,
+                               'a covariance with no volume cannot shrink, '
+                               'so the comparison would prove nothing')
+
+            self.assertGreaterEqual(
+                determinant(new),
+                determinant(old) - ROUNDING_TOLERANCE * size_of(new) ** 3,
+                'the determinant fell from %s to %s'
+                % (stamp_of(before), stamp_of(after)))
+
+            position = (after.pose.pose.position.x,
+                        after.pose.pose.position.y)
+            base = (before.pose.pose.position.x, before.pose.pose.position.y)
+            growth = subtracted(new, carried_from_base(old, base, position))
+            self.assertEqual(negative_minors(growth), [],
+                             'the growth from %s to %s has a negative '
+                             'direction: %r'
+                             % (stamp_of(before), stamp_of(after), growth))
+
+    def test_clearing_the_trajectory_resets_the_estimate_covariance(self):
+        """
+        Start the pose covariance afresh after clear_estimated_trajectory.
+
+        Every scan is a keyframe by default, so the first pose after the call
+        carries the step's own covariance, as published on the odometry.
+        """
+        self.harness.call('start')
+        self.harness.clear()
+        self.drive([(3.0, 2.5, 0.0), (3.02, 2.5, 0.0), (3.04, 2.5, 0.0)],
+                   [FIRST_STAMP, SECOND_STAMP, THIRD_STAMP])
+
+        self.assertGreaterEqual(len(self.harness.poses), 2)
+        self.assertFalse(
+            blocks_agree(planar_block(self.harness.poses[-1].pose.covariance),
+                         planar_block(
+                             self.harness.odometry[-1].pose.covariance)),
+            "the pose covariance before the call is the step's own already, "
+            'so a reset could not be told apart')
+
+        self.assertTrue(self.harness.call('clear_estimated_trajectory').success)
+        self.harness.clear()
+        self.harness.publish(build_scan(FOURTH_STAMP, (3.06, 2.5, 0.0)))
+        self.harness.spin()
+
+        self.assertEqual(len(self.harness.poses), 1)
+        self.assertEqual(len(self.harness.odometry), 1)
+        self.assertTrue(
+            blocks_agree(planar_block(self.harness.poses[0].pose.covariance),
+                         planar_block(
+                             self.harness.odometry[0].pose.covariance)),
+            "the pose covariance after the call is not the step's own")
+
+    def test_the_covariance_scales_default_to_the_fitted_values(self):
+        """
+        Declare both covariance scales with the values fitted on a robot.
+
+        The parameter files ship the same two values.
+        """
+        names = tuple(FITTED_COVARIANCE_SCALES)
+        values = parameter_values(self.harness, 'fsm_localisation', names,
+                                  SERVICE_TIMEOUT)
+
+        self.assertEqual(len(values), len(names))
+        for name, value in zip(names, values):
+            self.assertEqual(value.type, ParameterType.PARAMETER_DOUBLE, name)
+            self.assertEqual(value.double_value,
+                             FITTED_COVARIANCE_SCALES[name], name)
 
 
 @launch_testing.post_shutdown_test()
