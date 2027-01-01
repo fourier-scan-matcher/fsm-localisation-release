@@ -29,7 +29,6 @@ import math
 import time
 
 from geometry_msgs.msg import (
-    PoseStamped,
     PoseWithCovarianceStamped,
     TransformStamped,
 )
@@ -100,6 +99,12 @@ def room_scan(x, y, theta, width=8.0, height=5.0, size=SCAN_SIZE,
     return ranges
 
 
+def with_sector_reading(ranges, reading):
+    """Return ranges with the first sixth of the rays giving one reading."""
+    sector = len(ranges) // 6
+    return [reading] * sector + list(ranges)[sector:]
+
+
 def build_scan(stamp, pose, size=SCAN_SIZE):
     """Return a LaserScan of a rectangular room, stamped as asked."""
     scan = LaserScan()
@@ -146,7 +151,8 @@ class Harness(Node):
 
         self.create_subscription(Odometry, '/fsm_localisation/lo',
                                  self.odometry.append, qos)
-        self.create_subscription(PoseStamped, '/fsm_localisation/pose_estimate',
+        self.create_subscription(PoseWithCovarianceStamped,
+                                 '/fsm_localisation/pose_estimate',
                                  self.poses.append, qos)
         self.create_subscription(Path, '/fsm_localisation/path_estimate',
                                  self.paths.append, qos)

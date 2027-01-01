@@ -8,7 +8,7 @@ Both parameter files are keyed by the wildcard `/**:` rather than by a node name
 
 Only the settings of the running mode are read. That is what lets one file serve a mode while carrying nonsense for the other.
 
-The two files carry different topic names for the same setting. Both modes publish a pose on `pose_estimate_topic`, and the two are different message types. If both nodes ran from the topics of one file, incompatible messages would land on one topic.
+The two files carry different topic names for the same setting. Both modes publish a pose on `pose_estimate_topic`, and the two poses mean different things. The odometry mode publishes the pose of the sensor since the start, and the amelioration mode publishes the pose of the robot in the map. If both nodes ran from the topics of one file, the two would land on one topic, and a subscriber could not tell them apart.
 
 The two nodes also work side by side on a robot whose transform tree already places the sensor. The odometry node places a frame of its own, so the correcting node can still look up where the sensor sits on the robot. [What the odometry mode publishes](#what-the-odometry-mode-publishes) gives the detail.
 
@@ -28,6 +28,12 @@ In the odometry mode the first scan to arrive settles the size for the session, 
 
 Any other value reduces every scan to that many rays before matching, and refuses a scan that carries fewer. This is the setting to reach for when matching cannot keep up. Execution time rises faster than the ray count does, so halving the rays buys back more than half the time. If a match takes longer than the interval between its inputs, the node says so periodically and names this setting.
 
+## `xy_bound` and `t_bound`
+
+These two settings say how far from its first start a match may start again. A match can go wrong, for example when its position leaves the area that the map or the scan before covers. The matcher then draws a new start at random and tries again, which is a recovery. The new start lies at most `xy_bound` from the first start along x and along y, and is turned at most `t_bound` from it. With the shipped 0.2 m and pi/4, that is up to 0.2 m to either side and up to 45 degrees either way.
+
+The two settings do not limit how far a match moves the pose. A result can lie further than `xy_bound` from its start. Only `enforce_translation_bound` brings in a limit of that kind, and both shipped files leave it off.
+
 ## `ray_search`
 
 `ray_search` picks between two ways of finding the wall each ray meets.
@@ -40,9 +46,11 @@ Measured over 13908 matches drawn from a recorded dataset at `size_scan: 360`, `
 
 ## `rng_seed`
 
-`rng_seed` decides how the recovery search draws the poses it restarts a match from. `0`, the default, draws them from hardware entropy, as this algorithm has always done. Any other value seeds the generator of each executor thread with that value, once, at the first draw on that thread.
+`rng_seed` decides how the recovery search draws the poses it restarts a match from. `0`, the default, draws them from hardware entropy, as this algorithm has always done. With any other value, every match or correction that needs a recovery starts from the same random numbers, on whatever thread it runs. The recoveries inside one match go on from those numbers, so each of them tries other poses.
 
-The node runs several executor threads, and any of them may run a match or a correction. So which draw a recovery gets depends on the thread schedule. Two runs over the same input can still differ at a step that needed a recovery, and a correction can settle in one run and be refused in another. On a recording from a real robot, three odometry runs at `rng_seed` 1 went over the same 2000 scans. The second and the third each differed from the first from step 79.
+So a match or a correction with the same input and the same settings gives the same result each time in one process. A correction that was refused is refused again when it gets the same input. With `0`, such a repeat can give another result.
+
+A seed does not by itself make two runs of the node the same. The node may match other scans from one run to the next, because which scans it gets to depends on how fast it runs. FFTW may also pick another plan in another process. The CMake option `FSM_LOCALISATION_DETERMINISTIC_FFT=ON` prevents this, and the Docker build takes it as the argument `DETERMINISTIC_FFT=ON`. [Building](building.md) describes it.
 
 A match that needs no recovery draws nothing, so the seed does not change it.
 
@@ -54,7 +62,7 @@ The shipped amelioration configuration turns two of them on and leaves `enforce_
 
 The shipped odometry configuration leaves all three off. They default to off, since a node given neither configuration file has no mode to infer them from.
 
-With `recover_on_failed_sift` on, a correction reaches the recovery path more often than before. A correction that needs a recovery can differ from one run to the next, as [`rng_seed`](#rng_seed) explains.
+With `recover_on_failed_sift` on, a correction reaches the recovery path more often than before. With `rng_seed` at `0`, a correction that needs a recovery can differ from one run to the next, as [`rng_seed`](#rng_seed) explains.
 
 ## Keyframes
 
@@ -83,7 +91,7 @@ The columns at 1200 and 900 rays come from older code, with one run each and a k
 
 On a fourth recording, the robot stood still for 57 s. At 3600 rays its heading was 4.62 degrees off at the end without keyframes, and 0.00 degrees off with them (measured). On another recording of a standing robot, of 54 s, the two values were 0.11 and 0.00 degrees.
 
-A match that needs a recovery draws a random start, so two runs of one drive can end far apart. At 3600 rays, single runs of one drive ended up to 162 degrees apart in heading without keyframes. With keyframes it was up to 101 degrees. For this reason the table does not give the error at the end of a drive.
+With `rng_seed` at `0`, as in these runs, a match that needs a recovery draws a random start, so two runs of one drive can end far apart. At 3600 rays, single runs of one drive ended up to 162 degrees apart in heading without keyframes. With keyframes it was up to 101 degrees. For this reason the table does not give the error at the end of a drive.
 
 ### When to switch keyframes on
 
@@ -154,6 +162,8 @@ Set `base_frame_id` to the frame of the sensor only when this transform has to p
 The messages on `lo_topic` name `lo_frame_id` and, as their `child_frame_id`, the frame of the scan that produced them. When the tree of the robot places that frame, a consumer can carry the velocity to the robot through the tree.
 
 The velocity on `lo_topic` is the displacement since the last matched scan, divided by the time between the two scans. A scan between them that got no pose does not change it.
+
+Both the displacement and the velocity carry a covariance. The covariance of the velocity is that of the displacement divided by the square of the time, and it is zero where the message carries no velocity. [Covariance](covariance.md) says how the node makes them.
 
 ## `tf_lookup_timeout`
 
