@@ -2,6 +2,73 @@
 Changelog for package fsm_localisation
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+2.0.0 (2027-01-01)
+------------------
+* **The published covariance changes by default.** In amelioration mode the
+  corrected pose now carries a covariance estimated from the match. 1.1.0
+  copied the covariance of the incoming estimate. This also holds with a
+  parameter file from 1.1.0. Set the new parameter ``covariance_source`` to
+  ``copy`` to keep the old behaviour. This setting does not change the poses.
+* **Breaking.** Changes the type of ``pose_estimate_topic`` in odometry mode
+  from ``geometry_msgs/msg/PoseStamped`` to
+  ``geometry_msgs/msg/PoseWithCovarianceStamped``. A subscriber to the old
+  type receives nothing until it takes the new one.
+* **Breaking.** Adds the pure virtual function ``resolution()`` to
+  ``FSM::GridReference``, the side of one cell in metres. Code that derives
+  a map of its own from this class has to define it.
+* Publishes a covariance with every pose of odometry mode, on ``lo_topic``
+  for the displacement and the velocity, and on ``pose_estimate_topic`` for
+  the accumulated pose. Before, the covariances on ``lo_topic`` were zeros,
+  which a filter reads as certainty. Each covariance comes from how fast the
+  match gets worse around its answer. The page ``doc/covariance.md`` explains
+  it.
+* Adds ``covariance_source`` to amelioration mode. ``estimate``, the default,
+  publishes the covariance estimated from the match. ``copy`` keeps the
+  covariance of the incoming estimate, as before.
+* Adds ``map_covariance_scale``, 3500 by default, and
+  ``odometry_covariance_scale``, 440 by default, which multiply the estimate.
+  They were fitted on the recording of one robot. ``doc/covariance.md`` gives
+  the figures and says how to fit them to another robot. The covariances of
+  single odometry steps must not simply be added up. Over one second, 57 per
+  cent of the poses lay inside their 95 per cent ellipse on that recording.
+* Adds ``max_uncertainty_xy``, 0.2 m by default, and ``max_uncertainty_t``,
+  pi/4 by default, to both modes. A direction in which a match tells nothing
+  takes the variance of an even spread of that half width. A value of zero or
+  less is refused at start-up.
+* Makes ``set_initial_pose`` take the covariance of the message as well as its
+  pose, and ``clear_estimated_trajectory`` set the covariance back to zero.
+* Leaves rays that hit nothing out of the covariance of an odometry match. The
+  poses do not use this and do not change.
+* Adds the flag ``recovery_budget_spent`` to ``FSM::output_params``. The core
+  sets it when it stops because no recovery is left.
+* Adds the header ``match_covariance.hpp`` with the functions that estimate
+  and compose the covariances.
+* Reads a range below the ``range_min`` of its scan as a ray that hit nothing,
+  in both modes. Before, the node took it for a wall that touches the sensor.
+  **The published poses change** for a sensor that reports such ranges, and
+  they do not change for any other sensor. On the recording of a real robot
+  whose sensor does not see all the way round, and reports on average 16 of
+  its 1073 rays at 0.001 m, the share of odometry steps with no translation at
+  all fell from 58 to 18 per cent, and no match needed a recovery, where 1776
+  of 22590 did before.
+* Starts the draws of a non-zero ``rng_seed`` again at the first recovery of
+  each match and correction. Before, an executor thread seeded its generator
+  once, so the same correction run twice could give two different results.
+  With a seed, every match that needs a recovery now starts from the same
+  random numbers.
+* Gives ``0`` as ``rng_seed`` a generator of its own on each thread. Before, a
+  seeded match on the same thread decided what an unseeded one drew after it.
+* Rewrites the comments of ``params_odometry.yaml`` and
+  ``params_amelioration.yaml`` in plain words. Each comment says what the
+  setting does and gives an example with numbers. No value changes.
+* Says in the comments on ``xy_bound`` and ``t_bound`` that the two settings
+  set the start of a recovery and do not limit the result of a match.
+* Moves seven settings of the method to the end of the two files, with a note
+  that a user does not have to change them. They are
+  ``min_magnification_size``, ``max_magnification_size``, ``max_counter``,
+  ``ray_search``, ``enforce_early_gearup``, ``enforce_translation_bound`` and
+  ``recover_on_failed_sift``.
+
 1.1.0 (2026-12-28)
 ------------------
 * Adds settings to odometry mode for keyframes, for the start of a match and

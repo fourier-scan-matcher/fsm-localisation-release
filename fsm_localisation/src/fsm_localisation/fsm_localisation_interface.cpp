@@ -19,7 +19,9 @@
 // SOFTWARE.
 
 #include "fsm_localisation/fsm_localisation_interface.hpp"
+#include "fsm_localisation/match_covariance.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cassert>
@@ -28,12 +30,14 @@
 #include <exception>
 #include <expected>
 #include <format>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <rclcpp/expand_topic_or_service_name.hpp>
 #include <rclcpp/wait_for_message.hpp>
@@ -94,6 +98,50 @@ bool isUpsideDown(const geometry_msgs::msg::Quaternion& orientation)
   return rotation.getColumn(2).z() < 0.0;
 }
 
+/**
+ * @brief A covariance over x, y, z, roll, pitch and yaw, laid out row by row,
+ * as a ROS message carries it.
+ */
+using SpatialCovariance =
+  geometry_msgs::msg::PoseWithCovariance::_covariance_type;
+
+/** @brief The number of axes of a `SpatialCovariance`. */
+constexpr std::size_t kSpatialAxes = 6;
+
+/** @brief The axes of a `SpatialCovariance` that are x, y and yaw, in order. */
+constexpr std::array<std::size_t, 3> kPlanarAxes{0, 1, 5};
+
+/**
+ * @brief The x, y and yaw block of `spatial`.
+ */
+Eigen::Matrix3d planarCovarianceOf(const SpatialCovariance& spatial)
+{
+  Eigen::Matrix3d planar;
+
+  for (std::size_t row = 0; row < kPlanarAxes.size(); ++row)
+    for (std::size_t column = 0; column < kPlanarAxes.size(); ++column)
+      planar(row, column) =
+        spatial[kPlanarAxes[row] * kSpatialAxes + kPlanarAxes[column]];
+
+  return planar;
+}
+
+/**
+ * @brief A covariance that holds `planar` over x, y and yaw and zero over
+ * every other axis.
+ */
+SpatialCovariance spatialCovarianceOf(const Eigen::Matrix3d& planar)
+{
+  SpatialCovariance spatial{};
+
+  for (std::size_t row = 0; row < kPlanarAxes.size(); ++row)
+    for (std::size_t column = 0; column < kPlanarAxes.size(); ++column)
+      spatial[kPlanarAxes[row] * kSpatialAxes + kPlanarAxes[column]] =
+        planar(row, column);
+
+  return spatial;
+}
+
 rclcpp::QoS scanQos(const std::string& reliability, int depth)
 {
   rclcpp::QoS qos(static_cast<std::size_t>(depth));
@@ -104,6 +152,26 @@ rclcpp::QoS scanQos(const std::string& reliability, int depth)
     qos.reliable();
 
   return qos;
+}
+
+/**
+ * @brief The ranges a scan carries, each reading below the scan's own
+ * `range_min` made missing.
+ * @details By the convention of `sensor_msgs::msg::LaserScan`, such a reading
+ * is not a distance to anything. The matcher takes every finite reading above
+ * nought as a return, so it would read a wall that touches the sensor. The
+ * reading is made not a number, which the matcher already reads as a ray that
+ * hit nothing. A reading equal to `range_min` is a return.
+ */
+std::vector<double> rangesOf(const sensor_msgs::msg::LaserScan& scan)
+{
+  std::vector<double> ranges(scan.ranges.begin(), scan.ranges.end());
+
+  std::ranges::replace_if(ranges,
+    [&scan](const double range) { return range < scan.range_min; },
+    std::numeric_limits<double>::quiet_NaN());
+
+  return ranges;
 }
 
 /**
@@ -142,12 +210,10 @@ struct UprightScan
 UprightScan uprightScanOf(const sensor_msgs::msg::LaserScan& scan,
   const Pose& sensor_on_robot, const bool upside_down)
 {
+  const std::vector<double> ranges = rangesOf(scan);
+
   if (!upside_down)
-  {
-    return UprightScan{
-      sensor_on_robot,
-      std::vector<double>(scan.ranges.begin(), scan.ranges.end())};
-  }
+    return UprightScan{sensor_on_robot, ranges};
 
   const double rays = static_cast<double>(scan.ranges.size());
   const double skew =
@@ -158,7 +224,7 @@ UprightScan uprightScanOf(const sensor_msgs::msg::LaserScan& scan,
       sensor_on_robot.x,
       sensor_on_robot.y,
       FSM::Utils::wrapAngle(sensor_on_robot.t - skew)},
-    std::vector<double>(scan.ranges.rbegin(), scan.ranges.rend())};
+    std::vector<double>(ranges.rbegin(), ranges.rend())};
 }
 
 std::optional<double> yawOf(const geometry_msgs::msg::Quaternion& orientation)
@@ -272,6 +338,18 @@ std::string sentenceOf(const CorrectionError error)
   return "the correction failed for an unrecognised reason";
 }
 
+}
+
+std::optional<CovarianceSource> covarianceSourceFromName(
+  const std::string& name)
+{
+  if (name == "copy")
+    return CovarianceSource::copy;
+
+  if (name == "estimate")
+    return CovarianceSource::estimate;
+
+  return std::nullopt;
 }
 
 std::optional<Mode> modeFromName(const std::string& name)
@@ -529,10 +607,17 @@ std::string Interface::correctFrom(
       "builds", corrected->num_recoveries);
   }
 
-  const Pose corrected_base =
-    compose(corrected->corrected, invert(upright.sensor));
+  const Pose base_on_sensor = invert(upright.sensor);
+  const Pose corrected_base = compose(corrected->corrected, base_on_sensor);
+  const std::optional<Eigen::Matrix3d> corrected_base_covariance =
+    corrected->covariance.transform(
+      [&corrected, &base_on_sensor](const CurvatureCovariance& curvature)
+      {
+        return composedCovariance(corrected->corrected, curvature.covariance,
+          base_on_sensor, Eigen::Matrix3d::Zero());
+      });
 
-  publishCorrectedPose(estimate, corrected_base);
+  publishCorrectedPose(estimate, corrected_base, corrected_base_covariance);
   publishCorrectionTransforms(estimated_base, corrected_base, stamp);
 
   if (map_scan_publisher_)
@@ -579,12 +664,15 @@ void Interface::declareParameters()
   declare_parameter("enforce_early_gearup", false);
   declare_parameter("enforce_translation_bound", false);
   declare_parameter("recover_on_failed_sift", false);
+  declare_parameter("max_uncertainty_xy", 0.2);
+  declare_parameter("max_uncertainty_t", M_PI / 4);
   declare_parameter("keyframe_distance", 0.0);
   declare_parameter("keyframe_angle", 0.0);
   declare_parameter("start_from_previous_motion", false);
   declare_parameter("start_from_wheel_odometry", false);
   declare_parameter("max_speed", 0.0);
   declare_parameter("max_turn_rate", 0.0);
+  declare_parameter("odometry_covariance_scale", 440.0);
   declare_parameter("odom_frame_id", "odom");
 
   declare_parameter("initial_pose_topic", name + "/initial_pose");
@@ -596,6 +684,8 @@ void Interface::declareParameters()
   declare_parameter("pose_estimate_input_topic", "/amcl_pose");
   declare_parameter("map_scan_topic", name + "/map_scan");
   declare_parameter("map_scan_method", "ray_marching");
+  declare_parameter("covariance_source", "estimate");
+  declare_parameter("map_covariance_scale", 3500.0);
   declare_parameter("occupancy_threshold", 65);
   declare_parameter("robot_frame_id", "base_footprint");
   declare_parameter("estimate_frame_id", name + "/estimate");
@@ -652,13 +742,16 @@ void Interface::mapCallback(nav_msgs::msg::OccupancyGrid::ConstSharedPtr map)
 
 void Interface::publishCorrectedPose(
   const geometry_msgs::msg::PoseWithCovarianceStamped& estimate,
-  const Pose& corrected_base)
+  const Pose& corrected_base,
+  const std::optional<Eigen::Matrix3d>& estimated_covariance)
 {
   geometry_msgs::msg::PoseWithCovarianceStamped message;
   message.header.stamp = estimate.header.stamp;
   message.header.frame_id = global_frame_id_;
   message.pose.pose = retypePose(corrected_base);
-  message.pose.covariance = estimate.pose.covariance;
+  message.pose.covariance = covariance_source_ == CovarianceSource::estimate
+    ? spatialCovarianceOf(estimated_covariance.value())
+    : estimate.pose.covariance;
 
   corrected_pose_publisher_->publish(message);
 }
@@ -760,16 +853,15 @@ void Interface::publishOdometry(const MatchResult& result,
   message.child_frame_id = sensor_frame_id;
 
   message.pose.pose = retypePose(result.increment);
-
-  const std::array<double, 36> covariance{};
-  message.pose.covariance = covariance;
-  message.twist.covariance = covariance;
+  message.pose.covariance = spatialCovarianceOf(result.increment_covariance);
 
   if (interval > 0.0)
   {
     message.twist.twist.linear.x = result.increment.x / interval;
     message.twist.twist.linear.y = result.increment.y / interval;
     message.twist.twist.angular.z = result.increment.t / interval;
+    message.twist.covariance = spatialCovarianceOf(
+      result.increment_covariance / (interval * interval));
   }
   else
   {
@@ -800,10 +892,12 @@ void Interface::publishPath(const MatchResult& result,
 void Interface::publishPose(const MatchResult& result,
   const rclcpp::Time& stamp)
 {
-  geometry_msgs::msg::PoseStamped message;
+  geometry_msgs::msg::PoseWithCovarianceStamped message;
   message.header.stamp = stamp;
   message.header.frame_id = global_frame_id_;
-  message.pose = retypePose(result.accumulated);
+  message.pose.pose = retypePose(result.accumulated);
+  message.pose.covariance =
+    spatialCovarianceOf(result.accumulated_covariance);
 
   pose_publisher_->publish(message);
 }
@@ -874,6 +968,10 @@ Parameters Interface::readParameters(const Mode mode)
     get_parameter("enforce_translation_bound").as_bool();
   parameters.recover_on_failed_sift =
     get_parameter("recover_on_failed_sift").as_bool();
+  parameters.max_uncertainty_xy =
+    get_parameter("max_uncertainty_xy").as_double();
+  parameters.max_uncertainty_t =
+    get_parameter("max_uncertainty_t").as_double();
 
   if (mode == Mode::odometry)
   {
@@ -886,6 +984,8 @@ Parameters Interface::readParameters(const Mode mode)
       get_parameter("start_from_wheel_odometry").as_bool();
     parameters.max_speed = get_parameter("max_speed").as_double();
     parameters.max_turn_rate = get_parameter("max_turn_rate").as_double();
+    parameters.odometry_covariance_scale =
+      get_parameter("odometry_covariance_scale").as_double();
   }
 
   if (mode == Mode::amelioration)
@@ -893,6 +993,11 @@ Parameters Interface::readParameters(const Mode mode)
     parameters.occupancy_threshold =
       static_cast<int>(get_parameter("occupancy_threshold").as_int());
     parameters.map_scan_method = get_parameter("map_scan_method").as_string();
+    parameters.map_covariance_scale =
+      get_parameter("map_covariance_scale").as_double();
+    parameters.estimate_map_covariance = covarianceSourceFromName(
+      get_parameter("covariance_source").as_string())
+      == CovarianceSource::estimate;
   }
 
   return parameters;
@@ -986,7 +1091,7 @@ void Interface::scanCallback(sensor_msgs::msg::LaserScan::ConstSharedPtr scan)
 
   const rclcpp::Time stamp(scan->header.stamp);
 
-  const std::vector<double> ranges(scan->ranges.begin(), scan->ranges.end());
+  const std::vector<double> ranges = rangesOf(*scan);
 
   std::optional<tf2::Transform> sensor_in_odom;
   std::optional<Pose> wheel_motion;
@@ -1192,7 +1297,8 @@ void Interface::setInitialPose(
 
   {
     const std::lock_guard<std::mutex> lock(matcher_mutex_);
-    matcher_->setInitialPose(pose);
+    matcher_->setInitialPose(pose,
+      planarCovarianceOf(message.pose.covariance));
   }
 
   response->success = true;
@@ -1219,7 +1325,21 @@ void Interface::setUpAmelioration(const Parameters& parameters)
     throw std::invalid_argument(problem);
   }
 
+  const std::string source_name =
+    get_parameter("covariance_source").as_string();
+  const std::optional<CovarianceSource> source =
+    covarianceSourceFromName(source_name);
+
+  if (!source.has_value())
+  {
+    const std::string problem = "covariance_source must be \"copy\" or "
+      "\"estimate\", got \"" + source_name + "\"";
+    RCLCPP_FATAL(get_logger(), "Refusing to start: %s", problem.c_str());
+    throw std::invalid_argument(problem);
+  }
+
   casting_method_ = *method;
+  covariance_source_ = *source;
   occupancy_threshold_ = parameters.occupancy_threshold;
 
   transform_timeout_ = readTransformTimeout();
@@ -1298,8 +1418,9 @@ void Interface::setUpOdometry(const Parameters& parameters)
 
   odometry_publisher_ =
     create_publisher<nav_msgs::msg::Odometry>(readTopic("lo_topic"), 1);
-  pose_publisher_ = create_publisher<geometry_msgs::msg::PoseStamped>(
-    readTopic("pose_estimate_topic"), 1);
+  pose_publisher_ =
+    create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>(
+      readTopic("pose_estimate_topic"), 1);
   path_publisher_ = create_publisher<nav_msgs::msg::Path>(
     readTopic("path_estimate_topic"), 1);
 
