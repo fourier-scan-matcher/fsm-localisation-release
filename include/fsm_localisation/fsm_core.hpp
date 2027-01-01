@@ -169,6 +169,11 @@ class GridReference
     const unsigned int num_rays,
     const double max_range) const = 0;
 
+  /**
+   * @brief The side of one cell, in metres.
+   */
+  virtual double resolution() const noexcept = 0;
+
   protected:
 
   GridReference() = default;
@@ -297,6 +302,12 @@ struct output_params
    * start.
    */
   bool start_outside_reference;
+
+  /**
+   * @brief The match stopped because a recovery was due and every recovery
+   * allowed was spent. Its pose is the one that called for the recovery.
+   */
+  bool recovery_budget_spent;
   std::vector< Pose > trajectory;
 
   double rc;
@@ -313,6 +324,7 @@ struct output_params
     intersections_times = 0;
     num_recoveries = 0;
     start_outside_reference = false;
+    recovery_budget_spent = false;
     rc = 0;
     tc = 0;
   };
@@ -1463,18 +1475,26 @@ class Utils
     return scan;
   }
 
+  /**
+   * @brief The calling thread's engine for `seed`. Seed `0` has an engine of
+   * its own, seeded from hardware entropy, that no other seed touches.
+   */
   static std::mt19937& randomEngine(const unsigned int seed = 0)
   {
-    static thread_local std::mt19937 engine{std::random_device{}()};
+    static thread_local std::mt19937 entropy_engine{std::random_device{}()};
+    static thread_local std::mt19937 seeded_engine;
     static thread_local unsigned int current_seed = 0;
 
-    if (seed != 0 && seed != current_seed)
+    if (seed == 0)
+      return entropy_engine;
+
+    if (seed != current_seed)
     {
-      engine.seed(seed);
+      seeded_engine.seed(seed);
       current_seed = seed;
     }
 
-    return engine;
+    return seeded_engine;
   }
 
   static std::vector< std::pair<double,double> > scan2points(
@@ -3897,8 +3917,12 @@ class Match
 #ifdef FSM_LOCALISATION_TRACE
           Diagnostics::report("ERROR: MAXIMUM RECOVERIES");
 #endif
+          op->recovery_budget_spent = true;
           break;
         }
+
+        if (num_recoveries == 0 && ip.rng_seed != 0)
+          Utils::randomEngine(ip.rng_seed).seed(ip.rng_seed);
 
         num_recoveries++;
         *result_pose = l2recovery(virtual_pose, map, ip.xy_bound, ip.t_bound,
